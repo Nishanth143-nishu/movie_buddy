@@ -1,0 +1,295 @@
+=====================================================================
+PROJECT: MOVIE BUDDY
+Paste this whole file into the Antigravity IDE agent as the task prompt.
+=====================================================================
+
+ROLE
+You are a senior full-stack engineer. Build a complete, runnable app called
+"Movie Buddy" in this workspace. Work in this order: (1) inspect the dataset,
+(2) write a short plan, (3) implement, (4) run it and test it, (5) fix bugs,
+(6) write the README. Do not ask me questions unless something blocks you;
+state assumptions in the README instead.
+
+---------------------------------------------------------------------
+1. PRODUCT GOAL
+---------------------------------------------------------------------
+Movie Buddy recommends movies and series by "vibe" and tells users where to
+LEGALLY watch them in India.
+
+Example user input:
+  "Something light about friendship, Kannada or Hindi, under 2 hours,
+   free to watch"
+
+The app replies with UP TO 5 titles, chosen ONLY from the provided dataset
+(about 3,000 titles across Indian and international languages, including
+Kannada, Hindi, Tamil, Telugu and Malayalam).
+
+---------------------------------------------------------------------
+2. HARD RULES (non-negotiable)
+---------------------------------------------------------------------
+R1. Every recommended title MUST exist in the dataset. Never invent or
+    recall a title from model memory. Enforce this in code: after any LLM
+    step, validate each returned title ID against the dataset and drop
+    anything that does not match.
+R2. All displayed facts (year, language, runtime, seasons, rating,
+    platforms, access type, checked date) MUST come from dataset fields,
+    never from the LLM's memory.
+R3. Maximum 5 results. Fewer is fine. Zero is fine if nothing matches.
+R4. Only legal sources. Show only platforms that are present in the
+    dataset's availability data. Never link to or mention piracy sites,
+    torrents, or "free download" sites.
+R5. Availability is India-specific. If the dataset has other regions,
+    use only the India rows.
+R6. Every availability entry must display the date it was last checked.
+    If that date is older than 30 days, show a "may be outdated" note.
+R7. Hard constraints from the user (language, runtime, movie vs series,
+    access type like free) are FILTERS, not suggestions. Never return a
+    title that violates them. Vibe/theme is the soft part, handled by
+    ranking.
+R8. If no title satisfies all hard constraints, say so plainly, then offer
+    the closest matches with a clear label of exactly which constraint was
+    relaxed (for example "Runtime is 2h 10m, slightly over your 2h limit").
+    Never silently relax a constraint.
+R9. No hallucinated "why it matches": the explanation must reference real
+    dataset fields (genre, tags, synopsis, themes) of that title.
+
+---------------------------------------------------------------------
+3. DATASET HANDLING
+---------------------------------------------------------------------
+- Look for the dataset file in the workspace (CSV, JSON, XLSX or similar).
+  If there are several files, use the one with ~3,000 title rows and treat
+  any others (for example availability) as joinable tables.
+- First step: write a script that prints the schema, row count, null rates,
+  distinct values for language / type / access type, and 5 sample rows.
+  Save a short summary to docs/dataset_profile.md.
+- Normalise on load, without modifying the original file:
+    * language names (for example "Kannada", "kannada", "KN" -> "Kannada")
+    * type -> "movie" or "series"
+    * runtime -> integer minutes (for series, keep seasons and optionally
+      episode runtime)
+    * access type -> one of: "subscription", "free", "rent", "buy"
+    * rating -> float, remember which scale it uses (IMDb 10-pt, etc.)
+    * dates -> ISO format
+    * multi-valued fields (genres, languages, platforms) -> lists
+- A title can be available on multiple platforms with different access
+  types (for example free with ads on one, rent on another). Preserve all.
+- A title can have multiple languages (original and dubbed). Match the
+  user's language request against original language first and also against
+  available audio languages if the dataset has them; show which one matched.
+- Log, but do not crash on, rows with missing critical fields. Treat
+  missing as "unknown", and never guess a value. A title with unknown
+  runtime cannot satisfy a runtime filter.
+- Build a stable internal ID for each title if one does not exist.
+
+---------------------------------------------------------------------
+4. QUERY UNDERSTANDING
+---------------------------------------------------------------------
+Convert free-text input into a structured query:
+
+{
+  "vibe_text": "light, friendship",
+  "moods": ["light", "feel-good"],
+  "themes": ["friendship"],
+  "languages": ["Kannada", "Hindi"],
+  "type": null | "movie" | "series",
+  "max_runtime_min": 120,
+  "min_runtime_min": null,
+  "max_seasons": null,
+  "access_types": ["free"],
+  "platforms": [],
+  "min_rating": null,
+  "year_from": null,
+  "year_to": null,
+  "exclude_genres": [],
+  "ambiguities": []
+}
+
+- Use an LLM call with JSON output for parsing if an API key is configured
+  (read from env var, see section 8). ALSO implement a rule-based fallback
+  parser (regex and keyword maps) so the app still works with no API key.
+- Handle: "under 2 hours", "less than 90 mins", "short", "binge-worthy",
+  "one season", "free", "on Netflix", "no horror", "old classics",
+  "after 2015", "either Kannada or Hindi", "not Hindi".
+- "Free to watch" means access type = free. Do NOT treat "subscription" as
+  free. Mention that distinction in the README.
+- If the query is too vague (for example "something good"), still return
+  results, ranked by rating and popularity, and show a small hint inviting
+  the user to add mood, language or runtime.
+- If the query is not about movies at all, reply politely that Movie Buddy
+  only does movie and series recommendations.
+
+---------------------------------------------------------------------
+5. RETRIEVAL AND RANKING PIPELINE
+---------------------------------------------------------------------
+Step A: Hard filter the dataset using the structured query (language,
+        type, runtime, seasons, access type, year, excluded genres,
+        platform, min rating). Availability must be India only.
+Step B: Soft rank the survivors by vibe relevance:
+        - Build a text document per title (genres + tags + themes +
+          synopsis + mood keywords).
+        - Score with embeddings if available (sentence-transformers locally,
+          no paid API needed), with TF-IDF/BM25 as a fallback.
+        - Add a small boost for rating and for matches on multiple
+          requested themes.
+        - Add a light diversity step so the 5 picks are not near-duplicates
+          (for example avoid 5 titles from the same franchise). When the
+          user asked for multiple languages, try to include a spread of
+          them if quality allows.
+Step C: Take top 5.
+Step D: Generate the "hook" and "why it matches" text.
+        - Preferred: LLM writes both, given ONLY the dataset record for that
+          title plus the user's query, with an instruction to use only
+          supplied facts.
+        - Fallback with no API key: template-based text built from dataset
+          fields (a one-line hook from the synopsis's first sentence,
+          trimmed, and a why-it-matches sentence that cites the matched
+          tags, language and runtime).
+        - If the dataset already has a tagline or one-liner, use it for the
+          hook.
+Step E: Validate the final output against the dataset (R1 and R2), then
+        render.
+
+---------------------------------------------------------------------
+6. OUTPUT FORMAT PER RECOMMENDATION
+---------------------------------------------------------------------
+Each of the (up to 5) cards must show:
+  1. Title
+  2. Type badge: "Movie" or "Series"
+  3. Year
+  4. Language (and a note if matched via dubbed audio)
+  5. Runtime in "1h 45m" format for movies; for series, "N seasons"
+     (and episode count or episode runtime if available)
+  6. Rating (with the source, for example "IMDb 7.8/10")
+  7. One-line hook
+  8. Why it matches (1-2 sentences tied to the user's request)
+  9. Where to watch (India): a list of rows, each with
+       - platform name
+       - access type badge: Subscription / Free / Rent / Buy
+       - price if the dataset has it (for rent/buy)
+       - "Checked on: DD Mon YYYY"
+     Platforms matching the user's requested access type are listed first.
+     A "may be outdated" tag if the checked date is older than 30 days.
+  10. If a title has NO availability rows for India, show
+      "Streaming availability not found in dataset" instead of guessing.
+
+Also provide a short intro line above the cards that restates what was
+understood (for example "Light friendship picks in Kannada or Hindi,
+under 2h, free to watch") so the user can see the filters that were applied.
+
+The same data must be available as clean JSON from the API.
+
+---------------------------------------------------------------------
+7. UI
+---------------------------------------------------------------------
+- Single-page, mobile-friendly web UI, clean and modern.
+- A chat-style input box at the bottom with a send button, plus 4-5
+  clickable example prompts such as:
+    * "Something light about friendship, Kannada or Hindi, under 2 hours, free to watch"
+    * "Edge-of-the-seat Malayalam thriller, any platform"
+    * "Feel-good Tamil series, 1 season, subscription is fine"
+    * "Comfort watch for a rainy day, Telugu, under 2.5 hours"
+    * "Mind-bending international sci-fi, rent or buy is ok"
+- Optional filter chips (language, movie/series, runtime, access type) that
+  show the parsed filters and let the user edit or remove them. Editing a
+  chip re-runs the search.
+- Loading state, empty state, and a friendly error state.
+- Follow-ups such as "something shorter" or "same but in Tamil" should
+  modify the previous structured query (keep short session state).
+- Accessible: keyboard navigable, sufficient contrast, alt text for any
+  posters. Do not hotlink posters unless the dataset provides URLs;
+  otherwise use a clean text-only card.
+- Do not add login, payments or tracking.
+
+---------------------------------------------------------------------
+8. SUGGESTED TECH STACK (change only if you have a good reason)
+---------------------------------------------------------------------
+- Backend: Python 3.11+, FastAPI, pandas, scikit-learn (TF-IDF),
+  optional sentence-transformers.
+- Frontend: a single HTML page with vanilla JS or lightweight React via
+  Vite. Keep dependencies small.
+- LLM: optional. Read ANTHROPIC_API_KEY or GEMINI_API_KEY from env or .env
+  (never commit keys). The app MUST fully work without any key via the
+  rule-based fallbacks.
+- Endpoints:
+    POST /api/recommend   { "query": str, "session_id": str? }
+                          -> { parsed_query, results[], notes[] }
+    GET  /api/health
+    GET  /api/meta        -> available languages, platforms, counts
+- Run with one command: for example `uvicorn app.main:app --reload`
+  (serve the frontend from the same server).
+
+Suggested folder layout:
+  movie-buddy/
+    data/                 (the provided dataset, untouched)
+    app/
+      main.py
+      loader.py           (load + normalise dataset)
+      query_parser.py     (LLM parser + rule-based fallback)
+      filters.py          (hard constraints)
+      ranker.py           (vibe scoring + diversity)
+      explain.py          (hook + why text, LLM or template)
+      validate.py         (guardrails for R1/R2)
+      schemas.py
+    web/                  (frontend)
+    tests/
+    docs/dataset_profile.md
+    README.md
+    requirements.txt
+    .env.example
+
+---------------------------------------------------------------------
+9. TESTS AND ACCEPTANCE CRITERIA
+---------------------------------------------------------------------
+Write automated tests (pytest) and run them. The build is done only when
+all of these pass:
+
+T1. Example query "Something light about friendship, Kannada or Hindi,
+    under 2 hours, free to watch" returns <= 5 results; every result is in
+    the dataset; every language is Kannada or Hindi (or dubbed audio
+    clearly labelled); every runtime <= 120 min; every result has at least
+    one India availability row with access type "free".
+T2. A deliberately impossible query (for example "Kannada documentary
+    series under 20 minutes, free") returns an honest "no exact match"
+    message and clearly labelled near-matches, or an empty list. No
+    invented titles.
+T3. Validator test: inject a fake title into the LLM/explainer output and
+    confirm it is stripped.
+T4. A series query shows "N seasons", not a runtime; a movie query shows
+    runtime, not seasons.
+T5. Stale availability (>30 days) shows the "may be outdated" tag.
+T6. Works with no API key at all (fallback parser and template text).
+T7. Language normalisation: "kannada", "Kannada", "KN" all work.
+T8. "Not Hindi" and "no horror" exclusions are respected.
+T9. Never more than 5 results.
+T10. Titles with missing runtime are excluded when a runtime filter is
+     applied, and are not displayed with a made-up runtime.
+
+Also run the app, try at least 10 varied queries (include Tamil, Telugu,
+Malayalam, international, series, rent/buy, and vague ones), and paste a
+short report of the results in docs/test_report.md.
+
+---------------------------------------------------------------------
+10. README MUST INCLUDE
+---------------------------------------------------------------------
+- What the app does, in 3-4 lines
+- Setup and run instructions (copy-paste commands)
+- How the dataset is used, and the normalisation rules
+- How hard filters vs vibe ranking work
+- How the "only from dataset" guarantee is enforced
+- How the availability "checked date" is shown and the staleness rule
+- How "free" is defined
+- Known limitations and assumptions
+- A few example queries with sample output
+
+---------------------------------------------------------------------
+11. DEFINITION OF DONE
+---------------------------------------------------------------------
+- App starts with one command and the UI loads.
+- The example query from section 1 works end to end.
+- All tests in section 9 pass.
+- No title, fact or platform ever appears that is not in the dataset.
+- README and docs are complete.
+- Give me a final summary: what was built, how to run it, assumptions
+  made, and anything in the dataset that looked wrong or missing.
+
+BEGIN NOW with step (1): inspect the dataset and write docs/dataset_profile.md.
